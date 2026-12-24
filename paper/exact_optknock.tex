@@ -1,0 +1,500 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=22mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\emergencystretch=1.5em
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{remark}[theorem]{Remark}
+
+\newcommand{\QQ}{\mathbb{Q}}
+\newcommand{\RR}{\mathbb{R}}
+\newcommand{\ZZ}{\mathbb{Z}}
+\newcommand{\supp}{\operatorname{supp}}
+\newcommand{\Opt}{\mathsf{Opt}}
+\newcommand{\Rob}{\mathsf{Rob}}
+\newcommand{\HPR}{\mathsf{HPR}}
+
+\title{\textbf{Exact Rational Bilevel Metabolic Strain Design (\texttt{OptKnock} and \texttt{RobustKnock}) Eliminating Floating-Point Big-$M$ Artifacts on Public BiGG Genome-Scale Models}}
+
+\author{Anders Houlberg\\
+\small Ainders Math Lab, Copenhagen, Denmark\\
+\small \href{https://orcid.org/0009-0001-5943-3957}{ORCID: 0009-0001-5943-3957}}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Bilevel metabolic strain-design problems, namely optimistic \texttt{OptKnock} and pessimistic \texttt{RobustKnock}, seek at most $K$ reaction or gene deletions that couple microbial growth to overproduction of a target metabolite. Standard single-level mixed-integer linear programming (MILP) reformulations dualize the inner flux balance analysis (FBA) problem via big-$M$ complementarity constraints. On genome-scale reconstructions, stoichiometric coefficients span $10^{-6}$ to $10^{2}$ while reaction bounds reach $10^{3}\text{--}10^{6}$; consequently, IEEE-754 floating-point MILP solvers can return \texttt{kOptimal} with strong-duality residuals $\le 10^{-17}$ on knockouts that are suboptimal, spuriously overstated by $>200\times$, or strictly lethal in exact arithmetic.
+
+We present a big-$M$-free, exact-rational ($\QQ$) Logic-Based / Combinatorial Benders solver and an independent pure-stdlib certificate verifier for bilevel metabolic strain design over gene-associated internal reactions and Boolean gene--protein--reaction (GPR) rules on public UCSD BiGG reconstructions: \emph{Escherichia coli} core (\texttt{e\_coli\_core}), full genome-scale \emph{E.~coli} (\texttt{iJO1366}: 2,583 reactions, 1,805 metabolites, 1,367 genes), and genome-scale \emph{Saccharomyces cerevisiae} (\texttt{iMM904}: 1,577 reactions, 1,226 metabolites, 905 genes). Untrusted floating-point LP and SAT oracles (HiGHS~1.16.1, CaDiCaL~1.9.5) are decoupled from soundness: every inner LP optimum, Farkas infeasibility witness, stoichiometric coupling relation, and Benders cut is certified in exact $\QQ$, while global optimality is sealed by a pure Reverse Unit Propagation (RUP) unsatisfiability proof. We release a compact 70-certificate exact-$\QQ$ bundle across both \texttt{OptKnock} and \texttt{RobustKnock} (30 on \texttt{e\_coli\_core} for $K \in \{1,2,3\}$; 12 on \texttt{iMM904} for $K=1$; 28 on \texttt{iJO1366} covering $K=1$ reaction and gene knockouts, $K=2$ gene knockouts across all five fermentation targets plus ethanol \texttt{RobustKnock}, and $K=3$ gene knockouts for ethanol and D-lactate; five larger verified \texttt{iJO1366} instances are reproducible via the included generator), verified under \texttt{python3 -B -O -S} with zero third-party imports, zero floating-point proof arithmetic, official BiGG SHA-256 pinning, and 77/77 adversarial forgery tests rejected. A controlled forensic audit against HiGHS~1.16.1 documents four concrete floating-point big-$M$ failure modes, including trace-cofactor lethality leakage on \texttt{iJO1366}, $201\times$ ghost-knockout collapse, persistent collapse at $10^{-9}$ feasibility/integrality tolerances, and failure across the entire tested $M$ sweep ($M \in [10^{-1}, 10^{8}]$) on yeast \texttt{iMM904}.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Constraint-based metabolic strain design underpins industrial biotechnology for enzyme, organic acid, and biofuel production. In the canonical \texttt{OptKnock} formulation~\cite{burgard2003optknock}, an outer designer selects a deletion set $D$ of cardinality at most $K$ to maximize target metabolite secretion, anticipating that the inner cell maximizes its biomass growth rate $\mu$ subject to steady-state mass balance $Sv = 0$ and flux bounds. Because optimal biomass faces of genome-scale flux polytopes are frequently degenerate, \texttt{OptKnock} assumes optimistic tie-breaking by the cell, whereas \texttt{RobustKnock}~\cite{tepper2010predicting} maximizes the \emph{guaranteed minimum} target secretion over all biomass-optimal flux distributions.
+
+To solve these bilevel programs, standard single-level reformulations replace the inner linear program (LP) by its primal feasibility, dual feasibility, and strong-duality equality, linking each binary deletion indicator $y_j \in \{0,1\}$ to its dual knockout multiplier $\mu_j$ via big-$M$ constraints $|\mu_j| \le M(1-y_j)$ (either with reaction-specific bounds as in Burgard et al.~\cite{burgard2003optknock} or a uniform bound $M$)~\cite{kleinert2021survey,schneider2022straindesign}. Although Kleinert et al.~\cite{kleinert2020nofreelunch} established in general bilevel optimization that no valid polynomial-time verification of a big-$M$ constant exists without solving the bilevel problem itself, genome-scale metabolic models amplify this vulnerability for three structural reasons:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \textbf{Extreme stoichiometric dynamic range:} Trace cofactor demands in genome-scale biomass reactions have coefficients as small as $2\times 10^{-6}$ (biotin) in \texttt{iJO1366}~\cite{orth2011comprehensive} and $6\times 10^{-6}$ in \texttt{iMM904}~\cite{mo2009connecting}, while ATP maintenance and biomass coefficients reach $\sim 60$ and default upper bounds reach $10^{3}$ (\texttt{iJO1366}) or $999{,}999$ (\texttt{iMM904})---spanning up to $1.67 \times 10^{11}$.
+\item \textbf{Tiny true knockout shadow prices:} The exact inner dual multiplier $|\mu_j^*|$ of an optimal knockout reaction can be as small as $6\times 10^{-3}$ (e.g.\ \texttt{PYK} in \texttt{e\_coli\_core} and \texttt{FUM} in \texttt{iJO1366}), making the strong-duality equality sensitive to solver feasibility and integrality tolerances $\epsilon \in [10^{-9}, 10^{-6}]$.
+\item \textbf{Degenerate inner optima:} Optimistic \texttt{OptKnock} frequently selects knockouts whose worst-case target production at optimal biomass is identically zero, masking a complete failure of growth coupling unless the companion \texttt{RobustKnock} bound is also certified.
+\end{enumerate}
+
+\paragraph{Contributions.}
+We make four concrete contributions:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \textbf{Exact-$\QQ$ Big-$M$-Free Bilevel Solver.} We formulate and implement a Logic-Based / Combinatorial Benders decomposition over $\QQ$ that eliminates all big-$M$ constants. Every inner FBA solve, Farkas infeasibility check, stoichiometric coupling reduction, and Benders cut is certified in exact rational arithmetic via singleton basis peeling and FLINT exact integer matrix solves, while global master optimality is sealed by a pure-RUP unsatisfiability proof.
+\item \textbf{Forensic Audit of Floating-Point Big-$M$ Failures.} On public BiGG models using HiGHS~1.16.1 under both default and tightened ($10^{-9}$ feasibility/integrality) tolerances, we document four distinct, reproducible failure modes where floating-point MILP returns \texttt{kOptimal} with strong-duality residual $\le 10^{-17}$ yet fails exact-$\QQ$ verification: lower-end dual truncation, primal trace-cofactor lethality leakage (certifying a strictly lethal deletion \texttt{METAT} on \texttt{iJO1366} as viable), upper-end ghost-knockout collapse ($201\times$ error on \texttt{iJO1366}, persisting at $10^{-9}$ tolerances on \texttt{e\_coli\_core}), and failure across the entire tested $M$ sweep ($M \in [10^{-1}, 10^{8}]$) on yeast \texttt{iMM904}.
+\item \textbf{70 Compact Exact-$\QQ$ Global Optimality Certificates Across Three BiGG Models.} We certify global optimality for both \texttt{OptKnock} and \texttt{RobustKnock}---over gene-associated internal reactions (reaction mode) and Boolean GPR gene deletions (gene mode), together with the exact companion bound for every optimal strain---across 30 instances on \texttt{e\_coli\_core} ($K \in \{1,2,3\}$, five targets), 12 instances on \texttt{iMM904} ($K=1$, three targets), and 28 instances on full genome-scale \texttt{iJO1366} ($K=1$ reaction and gene modes across all five targets, $K=2$ gene mode across all five targets plus ethanol \texttt{RobustKnock}, and $K=3$ gene mode for ethanol and D-lactate). Five larger verified \texttt{iJO1366} certificates omitted solely to keep the release archive under 10~MB are reproducible via the included generator.
+\item \textbf{Zero-Dependency Pure-Stdlib Verifier and Adversarial Suite.} We ship a standalone Python verifier that runs under \texttt{python3 -B -O -S} with zero third-party imports, zero floating-point proof arithmetic, zero \texttt{assert} soundness gates, built-in official UCSD BiGG SHA-256 pinning, and an independent Shunting-Yard GPR parser. It verifies all 70 certificates end-to-end and rejects 77/77 adversarial forgery attacks.
+\end{enumerate}
+
+\paragraph{Related Work.}
+Exact rational LP certification via floating-point basis warm-starting and rational reconstruction has been pioneered by Applegate et al.~\cite{applegate2007exact} and Gleixner et al.~\cite{gleixner2016iterative,eifler2023computational} (SoPlex/VIPR), and exact rational FBA has been applied to ill-conditioned metabolic networks by Chindelevitch et al.~\cite{chindelevitch2014exact} (MONGOOSE). For bilevel strain design, \texttt{OptKnock}~\cite{burgard2003optknock}, \texttt{RobustKnock}~\cite{tepper2010predicting}, and minimal cut set frameworks~\cite{vonkamp2014enumeration,schneider2022straindesign} rely on floating-point MILP solvers with big-$M$ or indicator formulations. To our knowledge, no prior system produces solver-free, exact-$\QQ$ global optimality certificates---combining exact rational inner primal-dual/Farkas proofs with RUP-certified master optimality---for both \texttt{OptKnock} and \texttt{RobustKnock} on full genome-scale BiGG models such as \texttt{iJO1366} and \texttt{iMM904}.
+
+\section{Exact Rational Bilevel Problem Formulation}
+\label{sec:formulation}
+
+Let $\mathcal{M} = (S, l, u, c_{\mathrm{bio}}, c_{\mathrm{tar}}, \mathcal{K}, \mathcal{G}, \Phi)$ denote a metabolic network parsed losslessly from an official BiGG JSON model into exact rational arithmetic:
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+\item $S \in \QQ^{m \times n}$ is the stoichiometric matrix ($m$ metabolites, $n$ reactions),
+\item $l, u \in \QQ^{n}$ with $l \le u$ are exact flux lower and upper bounds (with optional exact rational \texttt{bound\_overrides}, such as anaerobic \texttt{EX\_o2\_e} $\in [0, 1000]$),
+\item $c_{\mathrm{bio}} = e_{\mathrm{bio}} \in \QQ^{n}$ selects the unique biomass reaction, $c_{\mathrm{tar}} = e_{\mathrm{tar}} \in \QQ^{n}$ selects the target metabolite exchange reaction (with $\mathrm{bio}, \mathrm{tar} \notin \mathcal{K}$), and $b_{\min} \in \QQ_{>0}$ is the minimum viable growth rate (we fix $b_{\min} = 1/50$ throughout),
+\item $\mathcal{K} \subseteq \{0,\dots,n-1\}$ is the set of knockable \emph{gene-associated} internal reactions (all satisfying $l_j \le 0 \le u_j$, enforced by the verifier so replacing $[l_j, u_j]$ with $[0, 0]$ is equivalent to intersecting with $v_j = 0$): all reactions with non-empty \texttt{gene\_reaction\_rule} whose ID does not start with \texttt{EX\_}, \texttt{DM\_}, \texttt{SK\_}, \texttt{BIOMASS}, or \texttt{ATPM}. Excluding GPR-less spontaneous and non-genetic transport reactions (4 on \texttt{e\_coli\_core} including \texttt{SUCCt3}, 127 on \texttt{iJO1366}, 368 on \texttt{iMM904}) reflects biologically implementable enzymatic targets; see Section~\ref{sec:discussion}.
+\end{itemize}
+
+\begin{definition}[Deletion Semantics: Reaction and Boolean GPR Gene Modes]
+\label{def:deletion}
+Let $\mathcal{I}$ be the set of knockable design items and $K \in \ZZ_{\ge 0}$ the knockout budget.
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+\item In \textbf{reaction mode}, $\mathcal{I} = \mathcal{K}$, and a deletion set $D \subseteq \mathcal{I}$ ($|D| \le K$) disables the reaction set $R(D) = D$.
+\item In \textbf{gene mode}, $\mathcal{I} = \mathcal{G}$ is the set of genes appearing in the GPR strings of $\mathcal{K}$. Each reaction $j \in \mathcal{K}$ has an exact Boolean GPR formula parsed into its reduced disjunctive normal form $\Phi_j = \bigvee_{C \in \mathcal{C}_j} \bigwedge_{g \in C} x_g$, where each clause $C \in \mathcal{C}_j$ represents an enzyme complex (isozyme) and $x_g = 1$ means gene $g$ is intact. Deleting $D \subseteq \mathcal{G}$ sets $x_g = 0$ for $g \in D$ and disables reaction $j$ if and only if every isozyme complex of $j$ is knocked out:
+\[
+j \in R(D) \iff \forall C \in \mathcal{C}_j,\; C \cap D \neq \emptyset.
+\]
+\end{itemize}
+\end{definition}
+
+Given disabled reactions $R \subseteq \mathcal{K}$, define the exact mutant flux polytope
+\[
+\mathcal{F}(R) = \bigl\{ v \in \QQ^{n} : Sv = 0,\; l \le v \le u,\; v_j = 0 \;\forall j \in R \bigr\}.
+\]
+The inner cell solves the exact rational biomass maximization LP:
+\[
+\mu^*(R) = \max \bigl\{ v_{\mathrm{bio}} : v \in \mathcal{F}(R) \bigr\} \quad (\text{with } \mu^*(R) = -\infty \text{ if } \mathcal{F}(R) = \emptyset).
+\]
+A deletion set $D$ is \emph{viable} if $\mu^*(R(D)) \ge b_{\min}$, and \emph{lethal} otherwise. For every viable $D$, let the exact optimal-biomass face be $\mathcal{F}^*(R(D)) = \{v \in \mathcal{F}(R(D)) : v_{\mathrm{bio}} = \mu^*(R(D))\}$. The optimistic (\texttt{OptKnock}) and pessimistic (\texttt{RobustKnock}) bilevel problems are
+\begin{align}
+z_{\Opt}^* &= \max_{\substack{D \subseteq \mathcal{I},\, |D| \le K \\ \mu^*(R(D)) \ge b_{\min}}} \Opt(D),
+\qquad \Opt(D) = \max_{v \in \mathcal{F}^*(R(D))} v_{\mathrm{tar}}, \label{eq:optknock}\\
+z_{\Rob}^* &= \max_{\substack{D \subseteq \mathcal{I},\, |D| \le K \\ \mu^*(R(D)) \ge b_{\min}}} \Rob(D),
+\qquad \Rob(D) = \min_{v \in \mathcal{F}^*(R(D))} v_{\mathrm{tar}}. \label{eq:robustknock}
+\end{align}
+For every optimal strain $D^*$ certified for \eqref{eq:optknock}, we also compute and certify its exact companion value $\Rob(D^*)$ (and symmetrically $\Opt(D^*)$ for \eqref{eq:robustknock}), immediately exposing any degeneracy gap $\Opt(D^*) - \Rob(D^*) > 0$.
+
+\section{Exact-\texorpdfstring{$\QQ$}{Q} Solver Architecture and Soundness Proofs}
+\label{sec:method}
+
+Our solver separates \emph{search} (untrusted floating-point LP and SAT oracles) from \emph{certification} (exact rational linear algebra and pure-RUP propositional refutation).
+
+\subsection{Exact-\texorpdfstring{$\QQ$}{Q} LP Certification via Basis Peeling and Exact Core Solve}
+\label{sec:exact_lp}
+
+Consider a rational LP $\max \{ c^\top v : Sv = 0,\; \tilde{l} \le v \le \tilde{u} \}$ over $\QQ^{n}$, where box bounds $(\tilde{l}, \tilde{u})$ incorporate both knocked-out reactions ($\tilde{l}_j = \tilde{u}_j = 0$ for $j \in R$) and any fixed or lower-bounded auxiliary coordinate (such as $\tilde{l}_{\mathrm{bio}} = \tilde{u}_{\mathrm{bio}} = \mu$ for second-stage target LPs, $\tilde{l}_{\mathrm{bio}} = b_{\min}$ for HPR bounds, or $\tilde{l}_{\mathrm{tar}} = z^*$ for the biomass ceiling LP). We call HiGHS~1.16.1 with presolve disabled to obtain a candidate primal-dual basis $(\mathcal{B}, \mathcal{N}_L, \mathcal{N}_U)$. Exploiting metabolic sparsity:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \textbf{Singleton peeling:} Iteratively eliminate all degree-1 rows and columns of the basis matrix $B$ in $O(\mathrm{nnz}(B))$ exact rational operations, isolating a compact coupled core $B_{\mathrm{core}}$.
+\item \textbf{Exact rational core solve:} Clear denominators of $B_{\mathrm{core}}$ into an integer matrix and solve $B_{\mathrm{core}} v_{\mathrm{core}} = r_{\mathrm{core}}$ and $B_{\mathrm{core}}^\top y_{\mathrm{core}} = c_{\mathrm{core}}$ exactly via FLINT (\texttt{fmpz\_mat.solve}), then back-substitute peeled variables in \texttt{gmpy2.mpq}.
+\item \textbf{Exact primal-dual optimality check:} Given candidate $(v, y) \in \QQ^{n} \times \QQ^{m}$, define reduced costs $r = c - S^\top y$ and the exact dual upper bound
+\[
+\mathrm{UB}(y; \tilde{l}, \tilde{u}, c) = \sum_{j : r_j > 0} r_j \tilde{u}_j + \sum_{j : r_j < 0} r_j \tilde{l}_j.
+\]
+\end{enumerate}
+
+\begin{proposition}[Exact Rational Strong Duality and Farkas Certification]
+\label{prop:lp_sound}
+Let $\tilde{\mathcal{F}} = \{w \in \QQ^{n} : Sw = 0,\; \tilde{l} \le w \le \tilde{u}\}$, $v \in \QQ^{n}$, and $y \in \QQ^{m}$.
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \textbf{Upper bound and optimality:} For every $w \in \tilde{\mathcal{F}}$, $c^\top w \le \mathrm{UB}(y; \tilde{l}, \tilde{u}, c)$. Consequently, if $v \in \tilde{\mathcal{F}}$ and $c^\top v = \mathrm{UB}(y; \tilde{l}, \tilde{u}, c)$, then $v$ is an exact global maximizer of $c^\top w$ on $\tilde{\mathcal{F}}$.
+\item \textbf{Farkas infeasibility:} Taking $c = 0$, if $\mathrm{UB}(y; \tilde{l}, \tilde{u}, 0) < 0$, then $\tilde{\mathcal{F}} = \emptyset$.
+\item \textbf{Box-tightened second-stage and ceiling duals:} Setting $\tilde{l}_{\mathrm{bio}} = \tilde{u}_{\mathrm{bio}} = \mu$ with $c = \pm e_{\mathrm{tar}}$ certifies $\max\{\pm w_{\mathrm{tar}} : w \in \mathcal{F}(R),\; w_{\mathrm{bio}} = \mu\} \le \mathrm{UB}(y; \tilde{l}, \tilde{u}, \pm e_{\mathrm{tar}})$; setting $\tilde{l}_{\mathrm{tar}} = z^*$ with $c = e_{\mathrm{bio}}$ certifies $\max\{w_{\mathrm{bio}} : w \in \mathcal{F}(\emptyset),\; w_{\mathrm{tar}} \ge z^*\} \le \mathrm{UB}(y; \tilde{l}, \tilde{u}, e_{\mathrm{bio}})$; and setting $\tilde{l}_{\mathrm{bio}} = b_{\min}$ with $c = e_{\mathrm{tar}}$ certifies the high-point relaxation $\HPR(R) \le \mathrm{UB}(y; \tilde{l}, \tilde{u}, e_{\mathrm{tar}})$.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+For any $w \in \tilde{\mathcal{F}}$, $Sw = 0$ implies $c^\top w = c^\top w - y^\top S w = r^\top w = \sum_{j=0}^{n-1} r_j w_j$. Since $\tilde{l}_j \le w_j \le \tilde{u}_j$, each term satisfies $r_j w_j \le r_j \tilde{u}_j$ when $r_j > 0$ and $r_j w_j \le r_j \tilde{l}_j$ when $r_j < 0$. Summing over $j$ gives $c^\top w \le \mathrm{UB}(y; \tilde{l}, \tilde{u}, c)$. If $c = 0$ and $\mathrm{UB}(y; \tilde{l}, \tilde{u}, 0) < 0$, then $0 < 0$, contradicting $\tilde{\mathcal{F}} \neq \emptyset$. Part~(3) is the direct specialization of Part~(1) to each box-tightened polytope $\tilde{\mathcal{F}}$ (and automatically handles either sign of the implicit dual multiplier on $w_{\mathrm{bio}} = \mu$ or $w_{\mathrm{tar}} \ge z^*$ via the sign of $r_{\mathrm{bio}}$ or $r_{\mathrm{tar}}$).
+\end{proof}
+
+Every dual certificate is therefore stored purely as a sparse vector $y \in \QQ^{m}$: the verifier computes $r = c - S^\top y$ and evaluates $\mathrm{UB}(y; \tilde{l}, \tilde{u}, c)$ independently in exact rational arithmetic, so no dual slack variables or multipliers can be forged.
+
+\subsection{Exact-\texorpdfstring{$\QQ$}{Q} Network Reductions: Coupling, Subunits, and Essentiality}
+\label{sec:reductions}
+
+Before running the master Benders loop, we apply three lossless, certified exact-$\QQ$ reductions:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \textbf{Exact stoichiometric coupling (reaction mode):} Reaction $j \in \mathcal{K}$ is coupled to canonical representative $\pi(j) = p \in \mathcal{K}$ if we certify a witness $(w, \alpha) \in \QQ^{m} \times (\QQ \setminus \{0\})$ satisfying $S^\top w = e_j - \alpha e_p$. For every $v$ with $Sv = 0$, $v_j = \alpha v_p$, so $v_j = 0 \iff v_p = 0$. We forbid chaining ($\pi(p) = p$) to keep the verifier's check single-step.
+\item \textbf{Exact GPR subunit equivalence (gene mode):} Two genes $g_1, g_2 \in \mathcal{G}$ that appear in the exact same set of DNF clauses across all $\Phi_j$ ($j \in \mathcal{K}$) have identical Boolean effect on every reaction; we define $\pi(g)$ as the lexicographically smallest canonical representative of $g$'s equivalence class.
+\item \textbf{Exact essentiality pruning:} Let $\mathcal{E}_{\mathrm{rxn}} \subseteq \mathcal{K}$ (resp.\ $\mathcal{E}_{\mathrm{gene}} \subseteq \pi(\mathcal{G})$) be the set of reactions (resp.\ canonical genes) certified essential by disabling $R(\{item\})$ and exhibiting either a Farkas certificate ($\mathrm{UB}(y; \tilde{l}, \tilde{u}, 0) < 0$) or a biomass dual with $\mathrm{UB}(y; \tilde{l}, \tilde{u}, e_{\mathrm{bio}}) < b_{\min}$.
+\end{enumerate}
+
+Let $\mathcal{A} = \pi(\mathcal{I}) \setminus \mathcal{E}$ denote the active (canonical, non-essential) design items.
+
+\begin{lemma}[Canonical Reduction Preserves Feasibility, Objective, and Budget]
+\label{lem:canonical}
+For any deletion set $D \subseteq \mathcal{I}$ with $|D| \le K$, its canonical image $D' = \pi(D) \subseteq \pi(\mathcal{I})$ satisfies:
+\begin{enumerate}[leftmargin=*,itemsep=1pt]
+\item $\mathcal{F}(R(D')) = \mathcal{F}(R(D))$ (hence $\mu^*(R(D')) = \mu^*(R(D))$, $\Opt(D') = \Opt(D)$, and $\Rob(D') = \Rob(D)$);
+\item $|D'| \le |D| \le K$;
+\item if $D$ is viable ($\mu^*(R(D)) \ge b_{\min}$), then $D' \subseteq \mathcal{A}$.
+\end{enumerate}
+\end{lemma}
+\begin{proof}
+(1) In reaction mode, $v_j = \alpha v_{\pi(j)}$ ($\alpha \neq 0$) on $\{Sv = 0\}$ implies $v_j = 0 \iff v_{\pi(j)} = 0$, so enforcing $v_j = 0$ for $j \in D$ defines the identical polytope as enforcing $v_p = 0$ for $p \in \pi(D)$. In gene mode, replacing each $g \in D$ by its subunit-equivalent representative $\pi(g)$ leaves the Boolean truth value of every DNF clause $C \in \mathcal{C}_j$ ($j \in \mathcal{K}$) unchanged, hence $R(\pi(D)) = R(D)$. (2) Because $\pi$ is a function, $|\pi(D)| \le |D| \le K$ (strictly smaller whenever $D$ contains two members of the same equivalence class). (3) If some $a \in D' \cap \mathcal{E}$, then $R(\{a\}) \subseteq R(D')$, so $\mathcal{F}(R(D')) \subseteq \mathcal{F}(R(\{a\}))$ and $\mu^*(R(D')) \le \mu^*(R(\{a\})) < b_{\min}$, contradicting viability. Thus $D' \subseteq \pi(\mathcal{I}) \setminus \mathcal{E} = \mathcal{A}$.
+\end{proof}
+
+\subsection{Big-\texorpdfstring{$M$}{M}-Free Exact Logic-Based Benders and Master SAT/RUP Proof}
+\label{sec:benders}
+
+Represent active items $\mathcal{A}$ by Boolean variables $d_1, \dots, d_{|\mathcal{A}|}$ ($d_i = 1 \iff i \in D$), constrained to $\sum_{i=1}^{|\mathcal{A}|} d_i \le K$ via the Sinz sequential counter CNF encoding~\cite{sinz2005towards}. Define the set of \emph{active-controlled knockable reactions} $\mathcal{K}_{\mathrm{act}} \subseteq \mathcal{K}$ and their positive literals $\ell(j)$ as follows:
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+\item In reaction mode, $\mathcal{K}_{\mathrm{act}} = \{j \in \mathcal{K} : \pi(j) \notin \mathcal{E}_{\mathrm{rxn}}\}$, with $\ell(j) = d_{\pi(j)}$.
+\item In gene mode, let $\mathcal{C}_j^{\mathrm{act}} = \{\pi(C) \setminus \mathcal{E}_{\mathrm{gene}} : C \in \mathcal{C}_j\}$ be the canonicalized active GPR clauses of reaction $j \in \mathcal{K}$ (each containing only canonical active genes in $\mathcal{A}$). Then $\mathcal{K}_{\mathrm{act}} = \{j \in \mathcal{K} \setminus \mathcal{E}_{\mathrm{rxn}} : \emptyset \notin \mathcal{C}_j^{\mathrm{act}}\}$. If $\mathcal{C}_j^{\mathrm{act}} = \{\{g\}\}$ is a single active gene, set $\ell(j) = d_g$; otherwise introduce a fresh Tseitin variable $z_j$ with one-sided deactivation clauses $\bigwedge_{C \in \mathcal{C}_j^{\mathrm{act}}} (\neg z_j \vee \bigvee_{g \in C} d_g)$ and set $\ell(j) = z_j$.
+\end{itemize}
+Notice that any knockable reaction $j \in \mathcal{K} \setminus \mathcal{K}_{\mathrm{act}}$ is either essential (cannot be disabled by any viable $D \subseteq \mathcal{A}$) or contains an isozyme complex consisting solely of essential genes (which cannot be knocked out by any $D \subseteq \mathcal{A}$); hence $R(D) \subseteq \mathcal{K}_{\mathrm{act}}$ for every viable $D \subseteq \mathcal{A}$.
+
+Suppose we have certified an incumbent viable deletion set $D^*$ with exact value $z^* \in \QQ$. We compute a global \emph{biomass ceiling} $\mu_{\mathrm{ceil}} \in \QQ$ certified by a single box-tightened exact dual $y \in \QQ^{m}$ (Proposition~\ref{prop:lp_sound}(3)) proving
+\[
+\max \bigl\{ v_{\mathrm{bio}} : v \in \mathcal{F}(\emptyset),\; v_{\mathrm{tar}} \ge z^* \bigr\} \le \mu_{\mathrm{ceil}}.
+\]
+Every Benders cut in the master refutation CNF $\Psi(z^*)$ belongs to one of five exact-$\QQ$ cut types:
+
+\begin{theorem}[Soundness of Exact-\texorpdfstring{$\QQ$}{Q} Logic-Based Benders Cuts]
+\label{thm:cuts}
+Let $D \subseteq \mathcal{A}$ be any deletion set with $|D| \le K$ that is viable ($\mu^*(R(D)) \ge b_{\min}$) and strictly improves the incumbent ($\Opt(D) > z^*$ in \textup{\texttt{OptKnock}} mode, or $\Rob(D) > z^*$ in \textup{\texttt{RobustKnock}} mode). Let $\sigma$ be the Boolean assignment setting $d_i = \mathbf{1}_{i \in D}$ for $i \in \mathcal{A}$ and (in gene mode) $z_j = \mathbf{1}_{j \in R(D)}$ for every Tseitin reaction $j$. Then $\sigma$ satisfies every clause of the following five types:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \textup{\textbf{\texttt{super\_ceiling}} cut:} Given any exact primal flux $v \in \mathcal{F}(\emptyset)$ with $v_{\mathrm{bio}} > \mu_{\mathrm{ceil}}$, the clause $\bigvee_{j \in \supp(v) \cap \mathcal{K}_{\mathrm{act}}} \ell(j)$ holds.
+\item \textup{\textbf{\texttt{lethal}} cut:} Given a subset $U \subseteq \mathcal{A}$ such that $R(U)$ admits either a Farkas infeasibility dual or a biomass dual with $\mathrm{UB} < b_{\min}$, the clause $\bigvee_{i \in U} \neg d_i$ holds.
+\item \textup{\textbf{\texttt{hpr\_bound}} cut:} Given a subset $U \subseteq \mathcal{A}$ such that the high-point relaxation $\max \{w_{\mathrm{tar}} : w \in \mathcal{F}(R(U)),\; w_{\mathrm{bio}} \ge b_{\min}\}$ admits an exact dual with $\mathrm{UB} \le z^*$ (or Farkas infeasibility), the clause $\bigvee_{i \in U} \neg d_i$ holds.
+\item \textup{\textbf{\texttt{candidate\_opt}} cut (\texttt{OptKnock} mode only):} Given $U \subseteq \mathcal{A}$ with certified biomass primal $v \in \mathcal{F}(R(U))$ and biomass dual proving $\mu^*(R(U)) = v_{\mathrm{bio}}$, and target dual proving $\Opt(U) \le z^*$, the clause
+\[
+\Bigl(\bigvee_{i \in U} \neg d_i\Bigr) \;\vee\; \mathbf{1}_{|U| < K} \Bigl(\bigvee_{j \in \supp(v) \cap \mathcal{K}_{\mathrm{act}}} \ell(j)\Bigr)
+\]
+holds.
+\item \textup{\textbf{\texttt{candidate\_rob}} cut (\texttt{RobustKnock} mode only):} Given $U \subseteq \mathcal{A}$ with certified biomass dual proving $\mu^*(R(U)) \le \mu_U$ and an exact primal flux $v \in \mathcal{F}(R(U))$ with $v_{\mathrm{bio}} = \mu_U$ and $v_{\mathrm{tar}} \le z^*$, the same clause as in~(4) holds.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+Let $D \subseteq \mathcal{A}$ be a hypothetical viable strictly improving deletion set ($|D| \le K$, $\mu^*(R(D)) \ge b_{\min}$, and $\Opt(D) > z^*$ or $\Rob(D) > z^*$), with induced assignment $\sigma$. We have $R(D) \subseteq \mathcal{K}_{\mathrm{act}}$ and the forward implication $j \in R(D) \implies \sigma(\ell(j)) = 1$ for every $j \in \mathcal{K}_{\mathrm{act}}$: in reaction mode, $D \subseteq \mathcal{A}$ consists of canonical elements, so $j \in R(D) = D$ implies $\pi(j) = j$ and $\sigma(\ell(j)) = \sigma(d_j) = 1$; in gene mode, either $\mathcal{C}_j^{\mathrm{act}} = \{\{g\}\}$ (so $j \in R(D)$ forces $g \in D$ and $\sigma(d_g) = 1$) or $\ell(j) = z_j$ with $\sigma(z_j) = \mathbf{1}_{j \in R(D)} = 1$. Consequently, $\sigma(\ell(j)) = 0$ for all $j \in \supp(v) \cap \mathcal{K}_{\mathrm{act}}$ implies $R(D) \cap \supp(v) = \emptyset$.
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item Because $D$ is strictly improving, there exists an optimal-biomass flux $w \in \mathcal{F}^*(R(D)) \subseteq \mathcal{F}(\emptyset)$ with $w_{\mathrm{tar}} > z^*$ and $w_{\mathrm{bio}} = \mu^*(R(D))$. By the certified ceiling bound, $\mu^*(R(D)) = w_{\mathrm{bio}} \le \mu_{\mathrm{ceil}}$. Now consider the cut's exact primal $v \in \mathcal{F}(\emptyset)$ with $v_{\mathrm{bio}} > \mu_{\mathrm{ceil}}$. If $\sigma(\ell(j)) = 0$ for every $j \in \supp(v) \cap \mathcal{K}_{\mathrm{act}}$, then $R(D) \cap \supp(v) = \emptyset$, so $v \in \mathcal{F}(R(D))$. This forces $\mu^*(R(D)) \ge v_{\mathrm{bio}} > \mu_{\mathrm{ceil}}$, a contradiction.
+\item If $U \subseteq D$, then $R(U) \subseteq R(D)$, so $\mathcal{F}(R(D)) \subseteq \mathcal{F}(R(U))$ and $\mu^*(R(D)) \le \mu^*(R(U)) < b_{\min}$, contradicting viability. Hence $U \not\subseteq D$, so $\sigma$ satisfies $\bigvee_{i \in U} \neg d_i$.
+\item If $U \subseteq D$, any $w \in \mathcal{F}^*(R(D))$ satisfies $w \in \mathcal{F}(R(U))$ and $w_{\mathrm{bio}} = \mu^*(R(D)) \ge b_{\min}$, so $w_{\mathrm{tar}} \le \HPR(R(U)) \le z^*$. Thus $\Rob(D) \le \Opt(D) \le z^*$, contradicting strict improvement.
+\item Suppose $U \subseteq D$. If $|U| = K$, then $|D| \le K$ forces $D = U$, giving $\Opt(D) = \Opt(U) \le z^*$, a contradiction. If $|U| < K$ and $\sigma(\ell(j)) = 0$ for all $j \in \supp(v) \cap \mathcal{K}_{\mathrm{act}}$, then $R(D) \cap \supp(v) = \emptyset$, so $v \in \mathcal{F}(R(D))$. Together with $\mathcal{F}(R(D)) \subseteq \mathcal{F}(R(U))$, this gives $\mu^*(R(U)) = v_{\mathrm{bio}} \le \mu^*(R(D)) \le \mu^*(R(U))$, so $\mu^*(R(D)) = \mu^*(R(U))$ and $\mathcal{F}^*(R(D)) \subseteq \mathcal{F}^*(R(U))$. Hence $\Opt(D) \le \Opt(U) \le z^*$, contradicting $\Opt(D) > z^*$.
+\item Suppose $U \subseteq D$. If $|U| = K$, then $D = U$ and $v \in \mathcal{F}^*(R(U))$ witnesses $\Rob(D) \le v_{\mathrm{tar}} \le z^*$, a contradiction. If $|U| < K$ and $\sigma(\ell(j)) = 0$ for all $j \in \supp(v) \cap \mathcal{K}_{\mathrm{act}}$, then $v \in \mathcal{F}(R(D))$ again forces $\mu^*(R(D)) = \mu^*(R(U)) = \mu_U$, so $v \in \mathcal{F}^*(R(D))$ directly witnesses $\Rob(D) \le v_{\mathrm{tar}} \le z^*$, contradicting $\Rob(D) > z^*$.\qedhere
+\end{enumerate}
+\end{proof}
+
+\begin{corollary}[Global Optimality via Pure-RUP Refutation]
+\label{cor:global}
+If the incumbent $D^*$ is certified viable with exact value $z^*$, every reduction and Benders cut passes exact-$\QQ$ verification, and the resulting CNF $\Psi(z^*)$ admits a valid pure-RUP derivation of the empty clause $\bot$, then $z^*$ is the exact global optimum of~\eqref{eq:optknock} (resp.~\eqref{eq:robustknock}) over all $D \subseteq \mathcal{I}$ with $|D| \le K$.
+\end{corollary}
+\begin{proof}
+Suppose for contradiction that there exists a viable $D \subseteq \mathcal{I}$ with $|D| \le K$ achieving strictly better target flux ($> z^*$). By Lemma~\ref{lem:canonical}, its canonical image $D' = \pi(D)$ satisfies $D' \subseteq \mathcal{A}$, $|D'| \le K$, and identical viability and target value ($> z^*$). Define the partial assignment $\sigma(d_i) = \mathbf{1}_{i \in D'}$ ($i \in \mathcal{A}$). By completeness of the Sinz sequential counter encoding~\cite{sinz2005towards}, because $\sum_{i \in \mathcal{A}} \sigma(d_i) = |D'| \le K$, $\sigma$ extends to the auxiliary counter variables while satisfying all cardinality clauses. In gene mode, further set $\sigma(z_j) = \mathbf{1}_{j \in R(D')}$ for every Tseitin reaction $j$: if $\sigma(z_j) = 0$ then $\neg z_j$ satisfies all clauses of $j$, while if $\sigma(z_j) = 1$ then $j \in R(D')$, so every active clause $C \in \mathcal{C}_j^{\mathrm{act}}$ contains at least one $g \in D'$, satisfying $\neg z_j \vee \bigvee_{g \in C} d_g$. Finally, by Theorem~\ref{thm:cuts}, $\sigma$ satisfies every verified Benders cut in $\Psi(z^*)$. Thus $\Psi(z^*)$ is satisfiable, contradicting the soundness of the pure-RUP derivation of $\bot$.
+\end{proof}
+
+During search, a sequential CaDiCaL~1.9.5 (\texttt{Cadical195}) candidate loop proposes deletion sets $D$, while up to four parallel exact-$\QQ$ worker processes pre-certify essentiality and certify post-hoc UNSAT-core cuts. Once UNSAT is reached, CaDiCaL's DRAT proof is backward-trimmed into a compact pure-RUP proof retaining only the derived clauses and Benders cuts actually referenced as unit-propagation antecedents of $\bot$. All rational vectors are shared across targets in a per-model pool using lossless common-denominator encoding $[d, [(i, n_i), \dots]]$ representing $v_i = n_i / d$.
+
+\section{Forensic Audit of Floating-Point Big-\texorpdfstring{$M$}{M} Artifacts}
+\label{sec:bigm_audit}
+
+To measure how floating-point big-$M$ \texttt{OptKnock} behaves against exact-$\QQ$ ground truth, we implemented an adapted single-level strong-duality big-$M$ MILP (following Burgard et al.~\cite{burgard2003optknock}, using a uniform dual bound $|\mu_j| \le M(1-y_j)$ rather than reaction-specific bounds) in HiGHS~1.16.1 (\texttt{audit\_bigm\_artifacts.py}) across \texttt{e\_coli\_core} ($K=2$, succinate and D-lactate; $M \in [10^{-4}, 10^{8}]$, 15~s limit), \texttt{iJO1366} ($K=1$, succinate; $M \in [10^{-3}, 10^{8}]$, 20~s limit), and \texttt{iMM904} ($K=1$, succinate; $M \in [10^{-1}, 10^{8}]$, 20~s limit). The three succinate benchmarks were swept under both HiGHS default tolerances (\texttt{mip\_feasibility\_tolerance} $= 10^{-6}$, from which HiGHS derives MIP subproblem feasibility tolerances) and tightened tolerances (setting \texttt{primal\_feasibility\_tolerance}, \texttt{dual\_feasibility\_tolerance}, and \texttt{mip\_feasibility\_tolerance} to $10^{-9}$, leaving \texttt{mip\_rel\_gap} at its default $10^{-4}$); \texttt{e\_coli\_core} D-lactate was swept under default tolerances. Only primal-feasible solutions (\texttt{kSolutionStatusFeasible}) were recorded. Placing $v_{\mathrm{bio}} \ge b_{\min}$ on the column bound while keeping native $l_{\mathrm{bio}} = 0$ in the strong-duality equality is exact in $\QQ$ (weak duality forces the biomass lower-bound multiplier $a_{\mathrm{bio}} = 0$), though under floating-point tolerances it can introduce an auxiliary slack term of order $b_{\min} a_{\mathrm{bio}}$. Every returned knockout $D$ was evaluated in exact $\QQ$ by our certified LP engine.
+
+\begin{table}[t]
+\centering
+\caption{Selected floating-point big-$M$ \texttt{OptKnock} failures in HiGHS~1.16.1 caught by exact-$\QQ$ verification (\texttt{bigm\_audit\_results.json}). Every shown run returned \texttt{kOptimal} with strong-duality residual $|\mathrm{SD}| \le 1.2\times 10^{-9}$ (mostly $\le 10^{-16}$). Exact optima: \texttt{e\_coli\_core} \texttt{EX\_succ\_e} ($K=2$) $= 9.1019$; \texttt{e\_coli\_core} \texttt{EX\_lac\_\_D\_e} ($K=2$) $= 18.0738$; \texttt{iJO1366} \texttt{EX\_succ\_e} ($K=1$) $= 0.2504$ (\texttt{FUM}); \texttt{iMM904} \texttt{EX\_succ\_e} ($K=1$) $= 5.4537$ (\texttt{PYRDC}).}
+\label{tab:bigm}
+\scriptsize
+\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{@{}llrrlrrrrl@{}}
+\toprule
+Model & Target ($K$) & Tol & $M$ & Ret.\ $D$ & MILP $z$ & Exact $z$ & Exact $\mu^*$ & $|\mathrm{SD}|$ & Failure Mode \\
+\midrule
+\texttt{e\_coli\_core} & \texttt{succ} (2) & def & $10^{-3}$ & $\emptyset$ & $0.0000$ & $0.0000$ & $0.2117$ & $5.6{\times}10^{-17}$ & Dual truncation \\
+\texttt{e\_coli\_core} & \texttt{succ} (2) & def & $10^{4}$ & \texttt{ALCD2x} & $13.1602$ & $0.0000$ & $0.1379$ & $3.5{\times}10^{-18}$ & Ghost-KO (3 leaks) \\
+\texttt{e\_coli\_core} & \texttt{succ} (2) & $10^{-9}$ & $10^{7}$ & \texttt{ACALD} & $13.1602$ & $0.0000$ & $0.1379$ & $1.7{\times}10^{-17}$ & Ghost-KO ($10^{-9}$, 6 leaks) \\
+\texttt{e\_coli\_core} & \texttt{lacD} (2) & def & $10^{4}$ & \texttt{ACKr,PYK} & $19.6960$ & $0.0000$ & $0.0913$ & $1.0{\times}10^{-17}$ & Ghost-KO (4 leaks) \\
+\midrule
+\texttt{iJO1366} & \texttt{succ} (1) & def & $10^{-3}$ & \texttt{METAT} & $0.0801$ & \emph{lethal} & $\mathbf{0.0000}$ & $5.6{\times}10^{-17}$ & Cofactor lethality leak \\
+\texttt{iJO1366} & \texttt{succ} (1) & def & $5{\times}10^{-3}$ & \texttt{METAT} & $0.0802$ & \emph{lethal} & $\mathbf{0.0000}$ & $0.0$ & Cofactor lethality leak \\
+\texttt{iJO1366} & \texttt{succ} (1) & $10^{-9}$ & $5{\times}10^{-3}$ & $\emptyset$ & $0.0800$ & $0.0800$ & $0.2415$ & $0.0$ & Dual trunc.\ (cuts \texttt{FUM}) \\
+\texttt{iJO1366} & \texttt{succ} (1) & def & $10^{6}$ & \texttt{AGMtex} & $16.1125$ & $0.0800$ & $0.2415$ & $3.5{\times}10^{-18}$ & Ghost-KO ($201\times$ error) \\
+\midrule
+\texttt{iMM904} & \texttt{succ} (1) & def & $10^{-1}$ & \texttt{PUNP4} & $13.7100$ & $0.0000$ & $0.2879$ & $3.1{\times}10^{-17}$ & No safe $M$ ($\mathrm{int}=0$) \\
+\texttt{iMM904} & \texttt{succ} (1) & def & $10^{1}$ & $\emptyset$ & $13.7100$ & $0.0000$ & $0.2879$ & $1.2{\times}10^{-9}$ & No safe $M$ ($\mathrm{int}=0$) \\
+\texttt{iMM904} & \texttt{succ} (1) & def & $10^{4}$ & \texttt{ALCD23yi} & $13.7100$ & $0.0000$ & $0.2879$ & $1.4{\times}10^{-12}$ & No safe $M$ (tested $M$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:bigm} reveals four distinct floating-point big-$M$ failure modes (in addition, on \texttt{iJO1366} under default tolerances, 4 of 8 swept $M$ values hit the 20~s time limit---two with no feasible incumbent---and under $10^{-9}$ tolerances 4 of 6 hit the time limit, three with no feasible incumbent):
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \textbf{Lower-end dual truncation:} When $M$ is too small to accommodate valid inner dual multipliers on the optimal knockout set (for reference, our certified exact-$\QQ$ optimal duals exhibit $|\mu^*| = 6.06\times 10^{-3}$ for \texttt{e\_coli\_core} \texttt{EX\_succ\_e} $K=2$ and $8.24\times 10^{-3}$ for \texttt{iJO1366} \texttt{FUM}, though dual degeneracy can permit different multipliers in general), HiGHS returns \texttt{kOptimal} while silently cutting off the true optimum: $0.0000$ vs.\ $9.1019$ at $M \le 10^{-3}$ on \texttt{e\_coli\_core}, and $0.0800$ vs.\ $0.2504$ at $M = 5\times 10^{-3}$ ($10^{-9}$ tol) on \texttt{iJO1366}.
+\item \textbf{Primal trace-cofactor lethality leakage:} On \texttt{iJO1366} under default tolerances ($M \in \{10^{-3}, 5\times 10^{-3}\}$), HiGHS returns \texttt{kOptimal} on $D = \{\texttt{METAT}\}$ (methionine adenosyltransferase, the sole producer of S-adenosylmethionine \texttt{amet\_c}) claiming full wild-type growth $\mu = 0.24150$ and $|\mathrm{SD}| \le 5.6\times 10^{-17}$. In exact $\QQ$, \texttt{METAT} is \textbf{strictly lethal} ($\mu^*(\{\texttt{METAT}\}) = 0 < b_{\min} = 0.02$). The recorded per-knockout solution telemetry (\texttt{ko\_leaks}) directly shows $y_{\texttt{METAT}} = 3.25\times 10^{-7} < 10^{-6}$ and leaked flux $v_{\texttt{METAT}} = 3.25\times 10^{-4}$ (bounded by $u_{\texttt{METAT}} y_{\texttt{METAT}}$ with $u_{\texttt{METAT}} = 1000$), roughly $6\times$ larger than the $2.23\times 10^{-4}\cdot \mu^* \approx 5.39\times 10^{-5}$ S-adenosylmethionine (\texttt{amet\_c}) demand in the \texttt{iJO1366} core biomass reaction (\texttt{BIOMASS\_Ec\_iJO1366\_\allowbreak core\_53p95M}).
+\item \textbf{Upper-end integrality-tolerance ghost-knockout collapse:} At $M = 10^{4}$ (\texttt{e\_coli\_core}) and $M = 10^{6}$ (\texttt{iJO1366}), HiGHS returns \texttt{kOptimal} with $|\mathrm{SD}| \le 1.05\times 10^{-17}$ ($3.5\times 10^{-18}$ on succinate; $1.04\times 10^{-17}$ on D-lactate) while perturbing 2--15 active binary variables by $1 - y_j \le 9.8\times 10^{-7} < 10^{-6}$. Each ``ghost'' fractional knockout absorbs up to $M(1-y_j)$ of inner shadow price without spending knockout budget $K$, collapsing the bilevel problem onto the High-Point Relaxation (HPR): $13.1602$ vs.\ exact $0.0000$ on \texttt{e\_coli\_core} succinate, $19.6960$ vs.\ exact $0.0000$ on D-lactate, and $16.1125$ vs.\ exact $0.0800$ (a $201\times$ overstatement) on \texttt{iJO1366} \texttt{AGMtex}. Tightening feasibility and integrality tolerances to $10^{-9}$ merely shifts collapse to $M = 10^{7}$ (\texttt{e\_coli\_core} succinate still reports \texttt{kOptimal} $13.1602$ with $\mathrm{int\_err} = 6.2\times 10^{-10}$ vs.\ exact $0.0000$).
+\item \textbf{Empty safe-$M$ window across the tested sweep on yeast \texttt{iMM904}:} On \texttt{iMM904}, whose native BiGG bounds are $[-999{,}999, 999{,}999]$, \emph{every} tested $M \in \{10^{-1},\allowbreak 1,\allowbreak 10,\allowbreak 10^{2},\allowbreak 10^{3},\allowbreak 10^{4},\allowbreak 10^{6},\allowbreak 10^{8}\}$ under default tolerances returns \texttt{kOptimal} at the exact HPR value $13.7100$ ($7986048187/\allowbreak 582500000$) on dummy or empty knockouts whose true exact-$\QQ$ secretion is $0.0000$, even when $\mathrm{max\_int\_err} = 0.0$, zero ghost leaks occur, and $|\mathrm{SD}| = 3.5\times 10^{-18}$. This collapse is consistent with large flux bounds ($u_j = 999{,}999$) amplifying MIP subproblem feasibility tolerances in the dual constraints and strong-duality equality even at exact integer binaries. Under tightened $10^{-9}$ tolerances, every $M \in [1, 10^{8}]$ hits the 20~s time limit (two with no feasible incumbent) without finding the certified exact optimum $5.4537$ (\texttt{PYRDC}).
+\end{enumerate}
+
+\section{Exact-\texorpdfstring{$\QQ$}{Q} Certified Results Across Three BiGG Models}
+\label{sec:results}
+
+Table~\ref{tab:models} summarizes the three official SHA-256-pinned UCSD BiGG reconstructions and our exact-$\QQ$ network reductions. All benchmarks fix $b_{\min} = 1/50$. Both \emph{E.~coli} models use anaerobic conditions (\texttt{EX\_o2\_e} $\in [0, 1000]$, \texttt{EX\_glc\_\_D\_e} $\in [-10, 1000]$); \texttt{iMM904} uses its native BiGG bounds (\texttt{EX\_glc\_\_D\_e} $\in [-10, 999{,}999]$, \texttt{EX\_o2\_e} $\in [-2, 999{,}999]$).
+
+\begin{table}[t]
+\centering
+\caption{Official UCSD BiGG models and exact-$\QQ$ network reduction statistics (zero floating-point rounding).}
+\label{tab:models}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+Model & Mets & Rxns & Genes & $\min_{S_{ij}\neq 0}|S_{ij}|$ & $\max|u_j|$ & Knock. & Coupl. & Ess.\ R/G & Act.\ R/G & Certs \\
+\midrule
+\texttt{e\_coli\_core} & 72 & 95 & 137 & $7.09{\times}10^{-2}$ & $10^{3}$ & 69 & 14 & 18 / 9 & 42 / -- & 30 \\
+\texttt{iMM904} & 1,226 & 1,577 & 905 & $6.00{\times}10^{-6}$ & $999{,}999$ & 1,043 & 212 & 139 / 106 & 755 / 720 & 12 \\
+\texttt{iJO1366} & 1,805 & 2,583 & 1,367 & $2.00{\times}10^{-6}$ & $10^{3}$ & 2,123 & 629 & 274 / 194 & 1,353 / 905 & 28 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Exact-\texorpdfstring{$\QQ$}{Q} Closure of Gene-Associated \texorpdfstring{\texttt{e\_coli\_core}}{e\_coli\_core} (\texorpdfstring{$K \in \{1,2,3\}$}{K in 1..3}, 30 Certificates)}
+\label{sec:res_core}
+
+Table~\ref{tab:core} reports all 30 exact-$\QQ$ certified global optima for anaerobic \texttt{e\_coli\_core} over all gene-associated internal reactions $\mathcal{K}$ across all five fermentation targets (acetate, ethanol, formate, D-lactate, succinate) for $K \in \{1,2,3\}$ under both \texttt{OptKnock} and \texttt{RobustKnock}. Several strong optimistic-vs.-pessimistic separations emerge in exact arithmetic:
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+\item For \texttt{EX\_succ\_e} at $K=1$, \texttt{OptKnock} achieves $46986249/6743000 \approx 6.9682$ on $\{\texttt{PYK}\}$, yet its certified companion \texttt{RobustKnock} floor is identically $0$; the true guaranteed $K=1$ optimum is $31291579/46142700 \approx 0.6781$ on $\{\texttt{PFL}\}$.
+\item For \texttt{EX\_lac\_\_D\_e} at $K=3$, \texttt{OptKnock} achieves $8115955661/\allowbreak 413223900 \approx 19.6406$ on $\{\texttt{ACKr},\allowbreak \texttt{PDH},\allowbreak \texttt{PYK}\}$ with companion \texttt{RobustKnock} $= 0$, whereas \texttt{RobustKnock} certifies $1335355086/\allowbreak 68076475 \approx 19.6155$ guaranteed secretion on $\{\texttt{ALCD2x}, \texttt{NADH16}, \texttt{PYK}\}$.
+\item For \texttt{EX\_succ\_e} at $K=3$, \texttt{OptKnock} reaches $13.1544$ (companion $9.8848$), while \texttt{RobustKnock} improves the guaranteed floor to $9.9108$ at $4.5\times$ higher biomass growth ($\mu^* = 0.0906$ vs.\ $0.0202$).
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Exact-$\QQ$ certified global optima on anaerobic \texttt{e\_coli\_core} ($K \in \{1,2,3\}$, gene-associated reaction mode, 30 certificates). ``Comp.'' gives the exact companion bound (\texttt{Rob} for \texttt{OptKnock}, \texttt{Opt} for \texttt{RobustKnock}). Exact reduced fractions are stored in \texttt{certificates/summary.json}.}
+\label{tab:core}
+\scriptsize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lc|lrrr|lrrr@{}}
+\toprule
+ & & \multicolumn{4}{c|}{\textbf{\texttt{OptKnock} (Optimistic)}} & \multicolumn{4}{c}{\textbf{\texttt{RobustKnock} (Pessimistic)}} \\
+Target & $K$ & Optimal $D^*$ & $\mu^*$ & $z_{\Opt}^*$ & Comp. & Optimal $D^*$ & $\mu^*$ & $z_{\Rob}^*$ & Comp. \\
+\midrule
+\texttt{EX\_ac\_e} & 1 & \texttt{PYK} & $0.1228$ & $9.1317$ & $9.1317$ & \texttt{PYK} & $0.1228$ & $9.1317$ & $9.1317$ \\
+\texttt{EX\_ac\_e} & 2 & \texttt{ALCD2x,PYK} & $0.1105$ & $9.2189$ & $9.2189$ & \texttt{ALCD2x,PYK} & $0.1105$ & $9.2189$ & $9.2189$ \\
+\texttt{EX\_ac\_e} & 3 & \texttt{ALCD2x,GLUDy,PYK} & $0.1039$ & $9.2652$ & $9.2652$ & \texttt{ALCD2x,GLUDy,PYK} & $0.1039$ & $9.2652$ & $9.2652$ \\
+\midrule
+\texttt{EX\_etoh\_e} & 1 & \texttt{PFL} & $0.1800$ & $16.5863$ & $16.5863$ & \texttt{PFL} & $0.1800$ & $16.5863$ & $16.5863$ \\
+\texttt{EX\_etoh\_e} & 2 & \texttt{ACKr,PYK} & $0.0913$ & $18.6125$ & $18.2685$ & \texttt{ACKr,PYK} & $0.0913$ & $18.2685$ & $18.6125$ \\
+\texttt{EX\_etoh\_e} & 3 & \texttt{ACKr,GLUDy,PYK} & $0.0852$ & $18.7054$ & $18.3845$ & \texttt{ACKr,NADH16,PYK} & $0.0913$ & $18.6125$ & $18.6125$ \\
+\midrule
+\texttt{EX\_for\_e} & 1 & \texttt{PYK} & $0.1228$ & $18.7261$ & $11.7580$ & \texttt{GLUDy} & $0.2001$ & $17.9242$ & $17.9242$ \\
+\texttt{EX\_for\_e} & 2 & \texttt{GLUDy,PYK} & $0.1148$ & $18.8095$ & $11.6429$ & \texttt{FRD7,PYK} & $0.1228$ & $18.7261$ & $18.7261$ \\
+\texttt{EX\_for\_e} & 3 & \texttt{ALCD2x,D\_LACt2,NADH16} & $0.0825$ & $19.1444$ & $19.1444$ & \texttt{ALCD2x,D\_LACt2,FRD7} & $0.0825$ & $19.1444$ & $19.1444$ \\
+\midrule
+\texttt{EX\_lac\_\_D\_e} & 1 & \texttt{ALCD2x} & $0.1379$ & $17.7580$ & $17.7580$ & \texttt{ACALD} & $0.1379$ & $17.7580$ & $17.7580$ \\
+\texttt{EX\_lac\_\_D\_e} & 2 & \texttt{ALCD2x,THD2} & $0.1253$ & $18.0738$ & $18.0738$ & \texttt{ALCD2x,THD2} & $0.1253$ & $18.0738$ & $18.0738$ \\
+\texttt{EX\_lac\_\_D\_e} & 3 & \texttt{ACKr,PDH,PYK} & $0.0234$ & $19.6406$ & $\mathbf{0.0000}$ & \texttt{ALCD2x,NADH16,PYK} & $0.0236$ & $19.6155$ & $19.6155$ \\
+\midrule
+\texttt{EX\_succ\_e} & 1 & \texttt{PYK} & $0.1228$ & $6.9682$ & $\mathbf{0.0000}$ & \texttt{PFL} & $0.1800$ & $0.6781$ & $0.6781$ \\
+\texttt{EX\_succ\_e} & 2 & \texttt{ALCD2x,PYK} & $0.1105$ & $9.1019$ & $9.1019$ & \texttt{ACALD,PYK} & $0.1105$ & $9.1019$ & $9.1019$ \\
+\texttt{EX\_succ\_e} & 3 & \texttt{ACALD,D\_LACt2,PFL} & $0.0202$ & $13.1544$ & $9.8848$ & \texttt{ACALD,D\_LACt2,THD2} & $0.0906$ & $9.9108$ & $9.9108$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Full Genome-Scale \texorpdfstring{\texttt{iJO1366}}{iJO1366} (28 Compact Certificates, \texorpdfstring{$K \in \{1,2,3\}$}{K in 1..3})}
+\label{sec:res_ijo}
+
+Table~\ref{tab:ijo} presents all 28 certified exact-$\QQ$ global optima shipped in the compact ($< 10$~MB) release bundle for full genome-scale anaerobic \texttt{iJO1366} (2,583 reactions, 1,805 metabolites, 1,367 genes). Five additional \texttt{iJO1366} gene-mode instances defined in \texttt{generate\_all\_certificates.py} (\texttt{EX\_ac\_e} and \texttt{EX\_for\_e} $K=3$ \texttt{OptKnock}, plus \texttt{EX\_ac\_e}, \texttt{EX\_for\_e}, and \texttt{EX\_succ\_e} $K=2$ \texttt{RobustKnock}) are omitted from the compact release archive solely to stay within the 10~MB bundle budget and can be reproduced with \texttt{repack\_compact\_certs.py --mode full}. Key scientific observations from Table~\ref{tab:ijo}:
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+\item \textbf{Reaction vs.\ Boolean GPR gene realism:} At $K=1$ for succinate, reaction mode disables fumarase (\texttt{FUM}, $z^* = 82858696/330942335 \approx 0.2504$), whereas gene mode certifies that \emph{no} single gene deletion can improve on wild-type succinate secretion ($z^* = 289699536/3619024285 \approx 0.0800$) because \texttt{FUM} is catalyzed by three isozymes (\texttt{fumA}, \texttt{fumB}, \texttt{fumC}). At $K=2$, gene \texttt{OptKnock} discovers $\{\texttt{b3731}(\texttt{atpC}), \texttt{b4381}(\texttt{deoC})\}$ ($z^* = 0.6344$, companion $0.0536$).
+\item \textbf{Severe optimistic degeneracy in genome-scale ethanol and D-lactate design:} In gene mode, deleting ATP synthase subunit $\varepsilon$ (\texttt{b3731}/\texttt{atpC}) gives \texttt{OptKnock} $= 17.5974$ at $K=1$ for \emph{both} ethanol and D-lactate, rising to $19.0233$ at $K=2$ with \texttt{ptsI} (\texttt{b2416}) and $19.2549$ at $K=3$ for D-lactate with \texttt{tpiA,ppc} (\texttt{b3919,b3956})---yet \emph{every single one} of these has an exact certified companion \texttt{RobustKnock} floor of $0$. By contrast, \texttt{RobustKnock} certifies guaranteed ethanol coupling of $10.0443$ at $K=1$ (\texttt{b3956}/\texttt{ppc}) and $11.0851$ at $K=2$ (\texttt{b1602}/\texttt{pntB}, \texttt{b3956}/\texttt{ppc}), and proves that \emph{no} single reaction or single gene deletion guarantees strictly positive D-lactate secretion ($z_{\Rob}^* = 0$ globally).
+\item \textbf{Full-genome $K=3$ closure:} Both shipped $K=3$ gene-level \texttt{OptKnock} certificates for ethanol ($355155723287/18365351360 \approx 19.3384$, companion $0.8598$, 2,307 cuts, 33,816 RUP steps) and D-lactate ($314020153687/16308572880 \approx 19.2549$, companion $0$, 2,262 cuts, 33,690 RUP steps) close the $\binom{905}{3} \approx 1.23 \times 10^{8}$ triple-gene search space to exact $\QQ$ global optimality.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Exact-$\QQ$ certified global optima on full genome-scale anaerobic \texttt{iJO1366} (28 compact-release certificates). Gene symbols: \texttt{b0351}=\texttt{mhpF}, \texttt{b1241}=\texttt{adhE}, \texttt{b1602}=\texttt{pntB}, \texttt{b2416}=\texttt{ptsI}, \texttt{b3731}=\texttt{atpC}, \texttt{b3919}=\texttt{tpiA}, \texttt{b3956}=\texttt{ppc}, \texttt{b4381}=\texttt{deoC}.}
+\label{tab:ijo}
+\footnotesize
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{@{}llcllrrrrr@{}}
+\toprule
+Mode & Obj. & $K$ & Target & Optimal $D^*$ & $\mu^*$ & $z^*$ & Comp. & Cuts & RUP \\
+\midrule
+rxn & \texttt{Opt} & 1 & \texttt{EX\_ac\_e} & \texttt{ACALD} & $0.1948$ & $17.0035$ & $0.1048$ & 62 & 169 \\
+rxn & \texttt{Rob} & 1 & \texttt{EX\_ac\_e} & \texttt{TPI} & $0.1622$ & $12.7214$ & $12.7214$ & 75 & 118 \\
+rxn & \texttt{Opt} & 1 & \texttt{EX\_etoh\_e} & \texttt{ATPS4rpp} & $0.1625$ & $17.5974$ & $\mathbf{0.0000}$ & 68 & 239 \\
+rxn & \texttt{Rob} & 1 & \texttt{EX\_etoh\_e} & \texttt{Htex} & $0.1622$ & $17.0699$ & $17.0699$ & 67 & 212 \\
+rxn & \texttt{Opt} & 1 & \texttt{EX\_for\_e} & \texttt{ACALD} & $0.1948$ & $34.7073$ & $0.9099$ & 62 & 169 \\
+rxn & \texttt{Rob} & 1 & \texttt{EX\_for\_e} & \texttt{TPI} & $0.1622$ & $26.0259$ & $26.0259$ & 75 & 91 \\
+rxn & \texttt{Opt} & 1 & \texttt{EX\_lac\_\_D\_e} & \texttt{ATPS4rpp} & $0.1625$ & $17.5974$ & $\mathbf{0.0000}$ & 67 & 374 \\
+rxn & \texttt{Rob} & 1 & \texttt{EX\_lac\_\_D\_e} & $\emptyset$ & $0.2415$ & $\mathbf{0.0000}$ & $0.0000$ & 115 & 2 \\
+rxn & \texttt{Opt} & 1 & \texttt{EX\_succ\_e} & \texttt{FUM} & $0.2401$ & $0.2504$ & $0.2504$ & 92 & 878 \\
+rxn & \texttt{Rob} & 1 & \texttt{EX\_succ\_e} & \texttt{FUM} & $0.2401$ & $0.2504$ & $0.2504$ & 100 & 876 \\
+\midrule
+gene & \texttt{Opt} & 1 & \texttt{EX\_ac\_e} & \texttt{b3919} (\texttt{tpiA}) & $0.1622$ & $12.7214$ & $12.7214$ & 31 & 1,009 \\
+gene & \texttt{Rob} & 1 & \texttt{EX\_ac\_e} & \texttt{b3919} (\texttt{tpiA}) & $0.1622$ & $12.7214$ & $12.7214$ & 25 & 726 \\
+gene & \texttt{Opt} & 1 & \texttt{EX\_etoh\_e} & \texttt{b3731} (\texttt{atpC}) & $0.1625$ & $17.5974$ & $\mathbf{0.0000}$ & 29 & 512 \\
+gene & \texttt{Rob} & 1 & \texttt{EX\_etoh\_e} & \texttt{b3956} (\texttt{ppc}) & $0.1650$ & $10.0443$ & $10.0443$ & 30 & 683 \\
+gene & \texttt{Opt} & 1 & \texttt{EX\_for\_e} & \texttt{b3919} (\texttt{tpiA}) & $0.1622$ & $26.0259$ & $26.0259$ & 34 & 866 \\
+gene & \texttt{Rob} & 1 & \texttt{EX\_for\_e} & \texttt{b3919} (\texttt{tpiA}) & $0.1622$ & $26.0259$ & $26.0259$ & 28 & 855 \\
+gene & \texttt{Opt} & 1 & \texttt{EX\_lac\_\_D\_e} & \texttt{b3731} (\texttt{atpC}) & $0.1625$ & $17.5974$ & $\mathbf{0.0000}$ & 33 & 1,023 \\
+gene & \texttt{Rob} & 1 & \texttt{EX\_lac\_\_D\_e} & $\emptyset$ & $0.2415$ & $\mathbf{0.0000}$ & $0.0000$ & 53 & 590 \\
+gene & \texttt{Opt} & 1 & \texttt{EX\_succ\_e} & $\emptyset$ & $0.2415$ & $0.0800$ & $0.0800$ & 44 & 291 \\
+gene & \texttt{Rob} & 1 & \texttt{EX\_succ\_e} & $\emptyset$ & $0.2415$ & $0.0800$ & $0.0800$ & 52 & 588 \\
+\midrule
+gene & \texttt{Opt} & 2 & \texttt{EX\_ac\_e} & \texttt{b0351,b1241} & $0.1948$ & $17.0035$ & $0.1048$ & 500 & 2,350 \\
+gene & \texttt{Opt} & 2 & \texttt{EX\_etoh\_e} & \texttt{b2416,b3731} & $0.0661$ & $19.0233$ & $\mathbf{0.0000}$ & 428 & 2,846 \\
+gene & \texttt{Rob} & 2 & \texttt{EX\_etoh\_e} & \texttt{b1602,b3956} & $0.1610$ & $11.0851$ & $11.0851$ & 647 & 1,145 \\
+gene & \texttt{Opt} & 2 & \texttt{EX\_for\_e} & \texttt{b0351,b1241} & $0.1948$ & $34.7073$ & $0.9099$ & 455 & 1,174 \\
+gene & \texttt{Opt} & 2 & \texttt{EX\_lac\_\_D\_e} & \texttt{b2416,b3731} & $0.0661$ & $19.0233$ & $\mathbf{0.0000}$ & 428 & 2,846 \\
+gene & \texttt{Opt} & 2 & \texttt{EX\_succ\_e} & \texttt{b3731,b4381} & $0.1616$ & $0.6344$ & $0.0536$ & 880 & 1,094 \\
+\midrule
+gene & \texttt{Opt} & 3 & \texttt{EX\_etoh\_e} & \texttt{b2416,b3731,b3956} & $0.0448$ & $19.3384$ & $0.8598$ & 2,307 & 33,816 \\
+gene & \texttt{Opt} & 3 & \texttt{EX\_lac\_\_D\_e} & \texttt{b3731,b3919,b3956} & $0.0504$ & $19.2549$ & $\mathbf{0.0000}$ & 2,262 & 33,690 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Genome-Scale Yeast \texorpdfstring{\texttt{iMM904}}{iMM904} (12 Certificates, \texorpdfstring{$K=1$}{K=1})}
+\label{sec:res_imm}
+
+Although floating-point big-$M$ \texttt{OptKnock} fails across the entire tested $M$ sweep on \texttt{iMM904} (Section~\ref{sec:bigm_audit}), our exact-$\QQ$ solver cleanly certifies all 12 $K=1$ reaction and gene instances across acetate, ethanol, and succinate (Table~\ref{tab:imm}). Notably, for succinate, reaction \texttt{OptKnock} chooses \texttt{PYRDC} ($52928251/9705003 \approx 5.4537$, companion \texttt{Rob} $= 0$), reaction \texttt{RobustKnock} chooses \texttt{CYOOm} ($17367558/27470939 \approx 0.6322$), while gene mode discovers \texttt{YBR196C} (\texttt{PGI1}, phosphoglucose isomerase) with \emph{exact tight coupling} $\Opt = \Rob = 633956078/\allowbreak 159203003 \approx 3.9821$---over $6\times$ stronger in guaranteed (\texttt{RobustKnock}) secretion than any single reaction deletion because \texttt{PGI1} simultaneously governs cytosolic glucose-6-phosphate isomerase fluxes via its multi-reaction GPR.
+
+\begin{table}[t]
+\centering
+\caption{Exact-$\QQ$ certified global optima on genome-scale yeast \texttt{iMM904} ($K=1$, default BiGG bounds, 12 certificates). Gene symbols: \texttt{Q0105}=\texttt{COB}, \texttt{YBR196C}=\texttt{PGI1}, \texttt{YGR193C}=\texttt{PDX1}, \texttt{YNL241C}=\texttt{ZWF1}.}
+\label{tab:imm}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lll|lrrr|lrrr@{}}
+\toprule
+ & & & \multicolumn{4}{c|}{\textbf{\texttt{OptKnock} (Optimistic)}} & \multicolumn{4}{c}{\textbf{\texttt{RobustKnock} (Pessimistic)}} \\
+Mode & Target & $K$ & Optimal $D^*$ & $\mu^*$ & $z_{\Opt}^*$ & Comp. & Optimal $D^*$ & $\mu^*$ & $z_{\Rob}^*$ & Comp. \\
+\midrule
+rxn & \texttt{EX\_ac\_e} & 1 & \texttt{PDHm} & $0.2815$ & $1.4764$ & $1.3538$ & \texttt{G6PDH2r} & $0.2857$ & $1.4686$ & $1.4686$ \\
+rxn & \texttt{EX\_etoh\_e} & 1 & \texttt{CYOR\_u6m} & $0.2093$ & $16.7872$ & $16.7576$ & \texttt{CYOR\_u6m} & $0.2093$ & $16.7576$ & $16.7872$ \\
+rxn & \texttt{EX\_succ\_e} & 1 & \texttt{PYRDC} & $0.1917$ & $5.4537$ & $\mathbf{0.0000}$ & \texttt{CYOOm} & $0.2075$ & $0.6322$ & $0.6605$ \\
+\midrule
+gene & \texttt{EX\_ac\_e} & 1 & \texttt{YGR193C} & $0.2815$ & $1.4764$ & $1.3538$ & \texttt{YNL241C} & $0.2857$ & $1.4686$ & $1.4686$ \\
+gene & \texttt{EX\_etoh\_e} & 1 & \texttt{Q0105} & $0.2093$ & $16.7872$ & $16.7576$ & \texttt{Q0105} & $0.2093$ & $16.7576$ & $16.7872$ \\
+gene & \texttt{EX\_succ\_e} & 1 & \texttt{YBR196C} & $0.2230$ & $3.9821$ & $3.9821$ & \texttt{YBR196C} & $0.2230$ & $3.9821$ & $3.9821$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Independent Pure-Stdlib Verification and Adversarial Testing}
+\label{sec:verification}
+
+To remove all numerical and combinatorial solver libraries (HiGHS, FLINT, GMP, and CaDiCaL via PySAT) from the trusted computing base (TCB), the standalone verifier \texttt{verify\_certificates.py} uses only the Python standard library and runs under \texttt{python3 -B -O -S} (no bytecode writes, assertions disabled, no site-packages). The TCB consists solely of the Python runtime and the verifier itself (including its BiGG JSON parser, Shunting-Yard GPR parser, knockable-reaction filter, and exact-$\QQ$/RUP checker). Structurally, every clause of the master CNF is independently derived by the verifier from exact-$\QQ$ witnesses and never read from the certificate. Its soundness checks enforce:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \textbf{Zero floating-point proof arithmetic and zero \texttt{assert} gates:} Every certificate and pool JSON file is parsed with strict hooks rejecting both floating-point literals (\texttt{parse\_float}) and non-finite constants (\texttt{parse\_constant} for \texttt{NaN}/\texttt{Infinity}), while raw BiGG model JSON files are parsed with \texttt{parse\_float=str} so decimal stoichiometry and bound literals are preserved verbatim as strings prior to exact \texttt{fractions.Fraction} conversion. All mathematical checks use exact \texttt{Fraction} and arbitrary-precision \texttt{int} (wall-clock timing uses \texttt{time.monotonic()} floats for display only). Every check failure raises an explicit \texttt{VerificationError}.
+\item \textbf{Official cryptographic model binding and transparent reporting:} The verifier embeds the pinned reference SHA-256 digests of the three official UCSD BiGG JSON models (retrieved via HTTPS on 2026-12-24) (\texttt{OFFICIAL\_\allowbreak BIGG\_\allowbreak SHA256}) and rejects any certificate whose model digest deviates unless \texttt{--allow-custom-\allowbreak models} is explicitly passed. Each certificate also pins the SHA-256 of its shared pool, forbids path traversal on both \texttt{pool\_file} and \texttt{model\_id} (including \texttt{..} and absolute paths, even under \texttt{--allow-custom-\allowbreak models}), and reports $b_{\min}$ and \texttt{bound\_overrides} on every \texttt{[VERIFIED]} line and in \texttt{certificates/\allowbreak summary.json}.
+\item \textbf{Independent witness and proof reconstruction:} Using an independent Shunting-Yard / RPN Boolean GPR parser (with word-boundary operator tokenization), the verifier re-parses the BiGG JSON model, re-derives every GPR DNF formula and subunit equivalence class, re-checks every stoichiometric coupling equality $S^\top w = e_j - \alpha e_p$ and non-chaining invariant, re-checks every essentiality dual, verifies exact incumbent primal/dual strong duality and companion value, independently reconstructs the Sinz sequential counter and Tseitin clauses, validates every Benders cut's exact-$\QQ$ witness, and replays the entire pure-RUP derivation to $\bot$.
+\end{enumerate}
+
+We further constructed a pure-stdlib adversarial forgery suite (\texttt{tests/test\_adversarial.py}) executing 77 targeted tamper attacks across seven categories: (A)~14 cryptographic, schema, float/NaN, official-digest, and path-traversal attacks (including re-stamping a modified BiGG model's SHA-256), (B)~7 bound-override and model-metadata attacks, (C)~10 coupling and essentiality forgeries (including a genuine exact-$\QQ$ two-hop coupling witness testing the anti-chaining guard), (D)~14 incumbent primal, dual, budget, and \texttt{OptKnock}-vs.-\texttt{RobustKnock} swap attacks (including $10^{-12}$ mass-balance perturbations), (E)~8 master CNF variable-omission and encoding attacks, (F)~11 Benders cut witness forgeries, and (G)~13 RUP proof truncation, dropped-cut, and sparse-vector encoding attacks. All 77/77 forgeries are rejected under \texttt{python3 -B -O -S}.
+
+\section{Limitations, Reproducibility, and License Hygiene}
+\label{sec:discussion}
+
+\paragraph{Scope and limitations.}
+First, our knockable reaction set $\mathcal{K}$ restricts reaction deletions to gene-associated internal reactions (excluding exchange/demand/sink/biomass/ATPM and GPR-less spontaneous or transport reactions: 4 on \texttt{e\_coli\_core} including \texttt{SUCCt3}, 127 on \texttt{iJO1366}, and 368 on \texttt{iMM904}). While this mirrors biologically realizable enzymatic knockouts, direct numerical comparison against GPR-agnostic literature benchmarks requires matching $\mathcal{K}$. Second, exact-$\QQ$ global certification at $K \ge 3$ in pure reaction mode on \texttt{iJO1366} remains combinatorially expensive when hundreds of linear peripheral biosynthesis reactions are treated as independent targets; biologically realistic Boolean GPR gene mode collapses these redundancies and makes $K \in \{1,2,3\}$ tractable on \texttt{iJO1366}. Extending $K=3$ exact certification to \texttt{RobustKnock} on full genome-scale models and incorporating thermodynamic or regulatory constraints remain open directions.
+
+\paragraph{BiGG license hygiene.}
+Because official BiGG reconstructions are distributed by UCSD for non-commercial use, no raw BiGG JSON files are redistributed in our MIT release. Users reproduce verification end-to-end by checking \texttt{MANIFEST.sha256}, running \texttt{fetch\_bigg\_models.py} (which downloads the three official files and verifies their SHA-256 hashes), and running \texttt{python3 -B -O -S verify\_certificates.py}.
+
+\begin{thebibliography}{13}
+
+\bibitem{applegate2007exact}
+D.~L.~Applegate, W.~Cook, S.~Dash, and D.~G.~Espinoza.
+\newblock Exact solutions to linear programming problems.
+\newblock \emph{Operations Research Letters}, 35(6):693--699, 2007.
+
+\bibitem{burgard2003optknock}
+A.~P.~Burgard, P.~Pharkya, and C.~D.~Maranas.
+\newblock OptKnock: A bilevel programming framework for identifying gene knockout strategies for microbial strain optimization.
+\newblock \emph{Biotechnology and Bioengineering}, 84(6):647--657, 2003.
+
+\bibitem{chindelevitch2014exact}
+L.~Chindelevitch, J.~Trigg, A.~Regev, and B.~Berger.
+\newblock An exact arithmetic toolbox for a consistent and reproducible structural analysis of metabolic network models.
+\newblock \emph{Nature Communications}, 5:4893, 2014.
+
+\bibitem{eifler2023computational}
+L.~Eifler and A.~Gleixner.
+\newblock A computational status update for exact rational mixed integer programming.
+\newblock \emph{Mathematical Programming}, 197:793--812, 2023.
+
+\bibitem{gleixner2016iterative}
+A.~M.~Gleixner, D.~E.~Steffy, and K.~Wolter.
+\newblock Iterative refinement for linear programming.
+\newblock \emph{INFORMS Journal on Computing}, 28(3):449--464, 2016.
+
+\bibitem{kleinert2020nofreelunch}
+T.~Kleinert, M.~Labb{\'e}, F.~Plein, and M.~Schmidt.
+\newblock There's no free lunch: On the hardness of choosing a correct big-$M$ in bilevel optimization.
+\newblock \emph{Operations Research}, 68(6):1716--1721, 2020.
+
+\bibitem{kleinert2021survey}
+T.~Kleinert, M.~Labb{\'e}, I.~Ljubi{\'c}, and M.~Schmidt.
+\newblock A survey on mixed-integer programming techniques in bilevel optimization.
+\newblock \emph{EURO Journal on Computational Optimization}, 9:100007, 2021.
+
+\bibitem{mo2009connecting}
+M.~L.~Mo, B.~{\O}.~Palsson, and M.~J.~Herrg{\aa}rd.
+\newblock Connecting extracellular metabolomic measurements to intracellular flux states in yeast.
+\newblock \emph{BMC Systems Biology}, 3:37, 2009.
+
+\bibitem{orth2011comprehensive}
+J.~D.~Orth, T.~M.~Conrad, J.~Na, J.~A.~Lerman, H.~Nam, A.~M.~Feist, and B.~{\O}.~Palsson.
+\newblock A comprehensive genome-scale reconstruction of \emph{Escherichia coli} metabolism---2011.
+\newblock \emph{Molecular Systems Biology}, 7:535, 2011.
+
+\bibitem{schneider2022straindesign}
+P.~Schneider, P.~S.~Bekiaris, A.~von~Kamp, and S.~Klamt.
+\newblock StrainDesign: a comprehensive Python package for computational design of metabolic networks.
+\newblock \emph{Bioinformatics}, 38(21):4981--4983, 2022.
+
+\bibitem{sinz2005towards}
+C.~Sinz.
+\newblock Towards an optimal CNF encoding of boolean cardinality constraints.
+\newblock In \emph{Principles and Practice of Constraint Programming (CP 2005)}, LNCS 3709, pages 827--831. Springer, 2005.
+
+\bibitem{tepper2010predicting}
+N.~Tepper and T.~Shlomi.
+\newblock Predicting metabolic engineering knockout strategies for chemical production: accounting for competing pathways.
+\newblock \emph{Bioinformatics}, 26(4):536--543, 2010.
+
+\bibitem{vonkamp2014enumeration}
+A.~von~Kamp and S.~Klamt.
+\newblock Enumeration of smallest intervention strategies in genome-scale metabolic networks.
+\newblock \emph{PLoS Computational Biology}, 10(1):e1003378, 2014.
+
+\end{thebibliography}
+
+\end{document}
