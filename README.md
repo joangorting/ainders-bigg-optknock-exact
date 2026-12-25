@@ -104,3 +104,7 @@ Every row in `certificates/summary.json` records `model_id`, `model_sha256`, `b_
 - `certificates/` — 70 verified exact-$\mathbb{Q}$ `.json.xz` certificates, 3 shared exact-$\mathbb{Q}$ pools, and `summary.json`.
 - `paper/exact_optknock.tex` & `paper/exact_optknock.pdf` — Technical manuscript and deterministic Tectonic PDF build.
 - `MANIFEST.sha256` — SHA-256 integrity manifest for every file in the release.
+
+## AI-Assisted Research & Verification Disclosure
+
+This work was conducted by **Anders Houlberg** (Research Lead, Ainders Math Lab, Copenhagen, Denmark) using Ainders Math Lab's AI-assisted mathematical research and formal-verification workflow, covering literature analysis, search-heuristic engineering, formalization, code synthesis, and independent multi-model adversarial review. Every mathematical claim and certificate in this repository is independently machine-checked by formal proof kernels and/or deterministic external verifiers, and the human author takes full responsibility for the release.
